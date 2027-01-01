@@ -351,6 +351,21 @@ class AddonProtocolClient @Inject constructor(
             ?.toMap()
             .orEmpty()
 
+        val trackers = obj["sources"]?.asStringList()
+            .orEmpty()
+            .mapNotNull { entry ->
+                val trimmed = entry.trim()
+                when {
+                    trimmed.startsWith("tracker:", ignoreCase = true) ->
+                        trimmed.substringAfter(':').trim().takeIf { it.isNotBlank() }
+                    trimmed.startsWith("udp://", ignoreCase = true) ||
+                        trimmed.startsWith("http://", ignoreCase = true) ||
+                        trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+                    else -> null
+                }
+            }
+            .distinct()
+
         val parsed = StreamMetadataParser.parse(name = nameField, title = titleField, filename = filename)
         val isDirect = !url.isNullOrBlank() && (
             url.startsWith("http://", true) || url.startsWith("https://", true)
@@ -376,7 +391,8 @@ class AddonProtocolClient @Inject constructor(
             languageTags = parsed.languageTags,
             headers = headers,
             filename = filename,
-            isPlayableDirect = isDirect
+            isPlayableDirect = isDirect,
+            trackers = trackers
         )
     }
 

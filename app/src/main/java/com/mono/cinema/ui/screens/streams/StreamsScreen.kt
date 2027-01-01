@@ -420,21 +420,28 @@ fun StreamsScreen(
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    if (!stream.isPlayableDirect) {
-                        val infoText = if (!stream.infoHash.isNullOrBlank()) {
-                            if (strings.isArabic) "هذا المصدر Magnet/InfoHash يتطلب تطبيقاً خارجياً أو خدمة Debrid للتحويل إلى رابط HTTP مباشر."
-                            else "This is an InfoHash/Torrent stream. Direct playback requires an HTTP stream (e.g. via Debrid) or an external handler."
-                        } else {
-                            if (strings.isArabic) "هذا المصدر يفتح عبر رابط خارجي." else "This stream opens via an external URL."
-                        }
+                    if (!stream.canPlayInternally) {
+                        val infoText = if (strings.isArabic) "هذا المصدر يفتح عبر رابط خارجي." else "This stream opens via an external URL."
                         Text(infoText, color = MonoColors.Warning, fontSize = 12.sp)
+                    } else if (stream.isTorrent) {
+                        val p2pInfo = if (strings.isArabic) {
+                            "بث P2P مدمج داخل Mono (libtorrent4j) — يدعم التقديم/الترجيع والترجمة والإيماءات دون تطبيق خارجي أو Debrid."
+                        } else {
+                            "Embedded P2P streaming via libtorrent4j — supports seeking, subtitles & gestures without Debrid or external apps."
+                        }
+                        Text(p2pInfo, color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
                     }
 
-                    // Internal Player option
-                    if (stream.isPlayableDirect) {
+                    // Internal Player option (enabled for both Direct HTTP and P2P Magnet/InfoHash)
+                    if (stream.canPlayInternally) {
+                        val internalSubtitle = if (stream.isTorrent) {
+                            "P2P Engine • Media3 ExoPlayer • Seeking • Subtitles"
+                        } else {
+                            "Media3 ExoPlayer • Gestures • Pro Subtitles"
+                        }
                         PlayerOptionRow(
                             title = strings.internalPlayer,
-                            subtitle = "Media3 ExoPlayer • Gestures • Pro Subtitles",
+                            subtitle = internalSubtitle,
                             icon = { Icon(Icons.Rounded.PlayArrow, null, tint = MaterialTheme.colorScheme.primary) },
                             onClick = {
                                 pendingStream = null
@@ -443,7 +450,7 @@ fun StreamsScreen(
                         )
                     }
 
-                    // External Players discovered on device
+                    // External Players discovered on device (direct HTTP streams)
                     if (stream.isPlayableDirect && state.externalPlayers.isNotEmpty()) {
                         Text(strings.externalPlayers, color = MonoColors.TextMuted, fontSize = 12.sp)
                         state.externalPlayers.forEach { ext ->
@@ -470,9 +477,10 @@ fun StreamsScreen(
                         Text(strings.noExternalPlayers, color = MonoColors.TextMuted, fontSize = 12.sp)
                     }
 
-                    // Fallback external URL or magnet
+                    // Secondary external URL or magnet option for torrent / external streams
                     if (!stream.isPlayableDirect) {
                         val extTarget = stream.externalUrl ?: stream.infoHash?.let { "magnet:?xt=urn:btih:$it" }
+                            ?: stream.url?.takeIf { it.startsWith("magnet:", ignoreCase = true) }
                         if (!extTarget.isNullOrBlank()) {
                             PlayerOptionRow(
                                 title = if (strings.isArabic) "فتح في تطبيق خارجي" else "Open externally",
@@ -506,6 +514,7 @@ private fun StreamCard(
     stream: StreamSource,
     onClick: () -> Unit
 ) {
+    val strings = LocalMonoStrings.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -606,9 +615,16 @@ private fun StreamCard(
                         Text("$it", color = MonoColors.TextSecondary, fontSize = 11.sp)
                     }
                 }
-                if (!stream.isPlayableDirect) {
+                if (stream.isTorrent) {
                     Text(
-                        text = if (!stream.infoHash.isNullOrBlank()) "Torrent / Hash" else "External",
+                        text = if (strings.isArabic) "P2P مدمج" else "P2P Built-in",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                } else if (!stream.isPlayableDirect) {
+                    Text(
+                        text = "External",
                         color = MonoColors.Warning,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold

@@ -126,4 +126,66 @@ class MonoUnitTests {
         assertEquals("Inception", decoded.favorites[0].title)
         assertEquals(24f, decoded.subtitleProfiles[0].style.fontSizeSp, 0.01f)
     }
+
+    @Test
+    fun testMagnetBuilderNormalizesHashAndTrackers() {
+        val hash = "A687CB351385A11FB00000000000000000000001"
+        val extracted = com.mono.cinema.player.torrent.MagnetBuilder.extractInfoHash(hash)
+        assertEquals(hash.lowercase(), extracted)
+
+        val magnet = com.mono.cinema.player.torrent.MagnetBuilder.buildMagnetUri(
+            infoHashOrMagnet = hash,
+            displayName = "Black Clover S02E13",
+            extraTrackers = listOf("udp://custom.tracker:6969/announce")
+        )
+        assertTrue(magnet.startsWith("magnet:?xt=urn:btih:${hash.lowercase()}"))
+        assertTrue(magnet.contains("custom.tracker"))
+        assertTrue(magnet.contains("tracker.opentrackr.org"))
+        assertEquals(hash.lowercase(), com.mono.cinema.player.torrent.MagnetBuilder.extractInfoHash(magnet))
+    }
+
+    @Test
+    fun testLocalTorrentHttpServerRangeParsing() {
+        val total = 10_000L
+        val openEnd = com.mono.cinema.player.torrent.LocalTorrentHttpServer.parseRangeHeader("bytes=500-", total)
+        assertNotNull(openEnd)
+        assertEquals(500L, openEnd?.start)
+        assertEquals(9_999L, openEnd?.end)
+
+        val bounded = com.mono.cinema.player.torrent.LocalTorrentHttpServer.parseRangeHeader("bytes=100-199", total)
+        assertNotNull(bounded)
+        assertEquals(100L, bounded?.start)
+        assertEquals(199L, bounded?.end)
+        assertEquals(100L, bounded?.length)
+
+        val suffix = com.mono.cinema.player.torrent.LocalTorrentHttpServer.parseRangeHeader("bytes=-250", total)
+        assertNotNull(suffix)
+        assertEquals(9_750L, suffix?.start)
+        assertEquals(9_999L, suffix?.end)
+
+        val invalid = com.mono.cinema.player.torrent.LocalTorrentHttpServer.parseRangeHeader("bytes=20000-", total)
+        assertNull(invalid)
+    }
+
+    @Test
+    fun testStreamSourceTorrentFlags() {
+        val p2p = com.mono.cinema.core.model.StreamSource(
+            id = "s1",
+            addonId = "torrentio",
+            addonName = "Torrentio",
+            title = "1080p",
+            infoHash = "a687cb351385a11fb00000000000000000000001",
+            isPlayableDirect = false
+        )
+        assertTrue(p2p.isTorrent)
+        assertTrue(p2p.canPlayInternally)
+
+        val http = p2p.copy(id = "s2", infoHash = null, url = "https://example.com/video.mp4", isPlayableDirect = true)
+        assertTrue(!http.isTorrent)
+        assertTrue(http.canPlayInternally)
+
+        val extOnly = p2p.copy(id = "s3", infoHash = null, externalUrl = "https://example.com/watch", isPlayableDirect = false)
+        assertTrue(!extOnly.isTorrent)
+        assertTrue(!extOnly.canPlayInternally)
+    }
 }

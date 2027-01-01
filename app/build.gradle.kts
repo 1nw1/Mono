@@ -15,8 +15,8 @@ android {
         applicationId = "com.mono.cinema"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -109,6 +109,13 @@ dependencies {
     implementation(libs.media3.ui)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.common)
+
+    // Embedded P2P Torrent Streaming Engine (libtorrent4j)
+    implementation(libs.libtorrent4j)
+    implementation(libs.libtorrent4j.android.arm64)
+    implementation(libs.libtorrent4j.android.arm)
+    implementation(libs.libtorrent4j.android.x64)
+    implementation(libs.libtorrent4j.android.x86)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

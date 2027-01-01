@@ -109,8 +109,15 @@ data class StreamSource(
     val languageTags: List<String> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
     val filename: String? = null,
-    val isPlayableDirect: Boolean = false
-)
+    val isPlayableDirect: Boolean = false,
+    val trackers: List<String> = emptyList()
+) {
+    val isTorrent: Boolean
+        get() = !infoHash.isNullOrBlank() || url?.startsWith("magnet:", ignoreCase = true) == true
+
+    val canPlayInternally: Boolean
+        get() = isPlayableDirect || isTorrent
+}
 
 @Serializable
 data class SubtitleTrack(

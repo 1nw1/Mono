@@ -122,6 +122,9 @@ import com.mono.cinema.data.repository.LibraryRepository
 import com.mono.cinema.player.PlaybackRequest
 import com.mono.cinema.player.PlayerSessionHolder
 import com.mono.cinema.player.SubtitleParser
+import com.mono.cinema.player.torrent.TorrentStreamEngine
+import com.mono.cinema.player.torrent.TorrentStreamState
+import com.mono.cinema.player.torrent.TorrentStreamStatus
 import com.mono.cinema.ui.theme.MonoColors
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
@@ -134,6 +137,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import kotlin.math.roundToInt
 
@@ -141,15 +145,38 @@ import kotlin.math.roundToInt
 class PlayerViewModel @Inject constructor(
     val sessionHolder: PlayerSessionHolder,
     val okHttpClient: OkHttpClient,
+    private val torrentStreamEngine: TorrentStreamEngine,
     private val settingsDataStore: SettingsDataStore,
     private val libraryRepository: LibraryRepository
 ) : ViewModel() {
+
+    val torrentState: StateFlow<TorrentStreamState> = torrentStreamEngine.state
 
     val settings: StateFlow<AppSettings> = settingsDataStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
     val subtitleProfiles: StateFlow<List<SubtitleProfile>> = libraryRepository.subtitleProfilesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun startTorrentIfNeeded(req: PlaybackRequest) {
+        if (!req.stream.isTorrent) {
+            torrentStreamEngine.stop()
+            return
+        }
+        val hashOrMagnet = req.stream.infoHash?.takeIf { it.isNotBlank() }
+            ?: req.stream.url?.takeIf { it.startsWith("magnet:", ignoreCase = true) }
+            ?: return
+        torrentStreamEngine.startStream(
+            infoHashOrMagnet = hashOrMagnet,
+            fileIdx = req.stream.fileIdx,
+            displayName = req.stream.filename ?: req.title,
+            trackers = req.stream.trackers
+        )
+    }
+
+    fun stopTorrent() {
+        torrentStreamEngine.stop()
+    }
 
     fun saveProgress(req: PlaybackRequest, positionMs: Long, durationMs: Long) {
         if (durationMs <= 0L) return
@@ -220,6 +247,7 @@ fun PlayerScreen(
     viewModel: PlayerViewModel = hiltViewModel()
 ) {
     val request by viewModel.sessionHolder.currentRequest.collectAsStateWithLifecycle()
+    val torrentState by viewModel.torrentState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val profiles by viewModel.subtitleProfiles.collectAsStateWithLifecycle()
     val strings = LocalMonoStrings.current
@@ -228,7 +256,7 @@ fun PlayerScreen(
     val scope = rememberCoroutineScope()
 
     val req = request
-    if (req == null || req.stream.url.isNullOrBlank()) {
+    if (req == null || !req.stream.canPlayInternally) {
         Box(
             modifier = Modifier.fillMaxSize().background(Color.Black),
             contentAlignment = Alignment.Center
@@ -259,18 +287,58 @@ fun PlayerScreen(
         }
     }
 
-    // Build ExoPlayer with OkHttpDataSource supporting custom HTTP headers
-    val exoPlayer = remember(req.stream.url) {
-        val dataSourceFactory = OkHttpDataSource.Factory(viewModel.okHttpClient).apply {
-            if (req.stream.headers.isNotEmpty()) {
+    // Start and stop embedded P2P engine lifecycle for torrent streams
+    DisposableEffect(req.stream.id) {
+        if (req.stream.isTorrent) {
+            viewModel.startTorrentIfNeeded(req)
+        }
+        onDispose {
+            if (req.stream.isTorrent) {
+                viewModel.stopTorrent()
+            }
+        }
+    }
+
+    val resolvedPlaybackUrl: String? = if (req.stream.isTorrent) {
+        if (torrentState.isReadyToPlay) torrentState.localUrl else null
+    } else {
+        req.stream.url
+    }
+
+    if (resolvedPlaybackUrl.isNullOrBlank()) {
+        TorrentPreparingOverlay(
+            req = req,
+            state = torrentState,
+            isArabic = strings.isArabic,
+            onRetry = { viewModel.startTorrentIfNeeded(req) },
+            onBack = {
+                viewModel.stopTorrent()
+                onBack()
+            }
+        )
+        return
+    }
+
+    // Build ExoPlayer with OkHttpDataSource supporting custom HTTP headers & longer timeout for local P2P loopback
+    val exoPlayer = remember(resolvedPlaybackUrl) {
+        val httpClient = if (req.stream.isTorrent) {
+            viewModel.okHttpClient.newBuilder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(90, TimeUnit.SECONDS)
+                .build()
+        } else {
+            viewModel.okHttpClient
+        }
+        val dataSourceFactory = OkHttpDataSource.Factory(httpClient).apply {
+            if (!req.stream.isTorrent && req.stream.headers.isNotEmpty()) {
                 setDefaultRequestProperties(req.stream.headers)
             }
-            setUserAgent(req.stream.headers["User-Agent"] ?: "Mono-Android/1.0")
+            setUserAgent(req.stream.headers["User-Agent"] ?: "Mono-Android/1.1")
         }
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build().apply {
-                setMediaItem(Media3Item.fromUri(Uri.parse(req.stream.url)))
+                setMediaItem(Media3Item.fromUri(Uri.parse(resolvedPlaybackUrl)))
                 setPlaybackSpeed(settings.defaultPlaybackSpeed)
                 if (req.resumePositionMs > 5000L) {
                     seekTo(req.resumePositionMs)
@@ -914,6 +982,153 @@ fun PlayerScreen(
             },
             onDismiss = { showSubtitleSheet = false }
         )
+    }
+}
+
+@Composable
+private fun TorrentPreparingOverlay(
+    req: PlaybackRequest,
+    state: TorrentStreamState,
+    isArabic: Boolean,
+    onRetry: () -> Unit,
+    onBack: () -> Unit
+) {
+    val statusText = when (state.status) {
+        TorrentStreamStatus.IDLE, TorrentStreamStatus.CONNECTING ->
+            if (isArabic) "جاري الاتصال بشبكة P2P..." else "Connecting to P2P swarm..."
+        TorrentStreamStatus.FETCHING_METADATA ->
+            if (isArabic) "جاري جلب بيانات التورنت من الأقران..." else "Fetching torrent metadata from peers..."
+        TorrentStreamStatus.BUFFERING ->
+            if (isArabic) "جاري تجهيز البث المبدئي..." else "Buffering initial pieces..."
+        TorrentStreamStatus.STREAMING ->
+            if (isArabic) "جاري تشغيل المشغل..." else "Starting player..."
+        TorrentStreamStatus.ERROR ->
+            state.errorMessage ?: if (isArabic) "تعذّر تشغيل مصدر التورنت" else "Failed to start torrent stream"
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF090A0D))
+    ) {
+        IconButton(
+            onClick = onBack,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(16.dp)
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.1f))
+        ) {
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null, tint = Color.White)
+        }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .fillMaxWidth(0.75f)
+                .clip(RoundedCornerShape(24.dp))
+                .background(MonoColors.SurfaceElevated)
+                .padding(horizontal = 28.dp, vertical = 26.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (state.status != TorrentStreamStatus.ERROR) {
+                CircularProgressIndicator(
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(38.dp)
+                )
+            }
+
+            Text(
+                text = req.title,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+
+            Text(
+                text = state.fileName ?: req.stream.filename ?: req.stream.addonName,
+                color = MonoColors.TextSecondary,
+                fontSize = 12.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+
+            Text(
+                text = statusText,
+                color = if (state.status == TorrentStreamStatus.ERROR) MonoColors.Error else MaterialTheme.colorScheme.primary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center
+            )
+
+            if (state.status == TorrentStreamStatus.BUFFERING) {
+                LinearProgressIndicator(
+                    progress = { state.bufferProgress.coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = Color.White.copy(alpha = 0.15f)
+                )
+            } else if (state.status != TorrentStreamStatus.ERROR) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(50)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = Color.White.copy(alpha = 0.15f)
+                )
+            }
+
+            if (state.status != TorrentStreamStatus.ERROR) {
+                val statsLine = buildString {
+                    append(formatSpeed(state.downloadRateBytesPerSec))
+                    append(" • ")
+                    append(if (isArabic) "${state.numPeers} أقران (${state.numSeeds} بذور)" else "${state.numPeers} peers (${state.numSeeds} seeds)")
+                    if (state.fileSizeBytes > 0L) {
+                        append(" • ")
+                        append(formatSize(state.fileSizeBytes))
+                    }
+                }
+                Text(
+                    text = statsLine,
+                    color = MonoColors.TextMuted,
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (state.status == TorrentStreamStatus.ERROR) {
+                    TextButton(onClick = onRetry) {
+                        Text(if (isArabic) "إعادة المحاولة" else "Retry", color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                TextButton(onClick = onBack) {
+                    Text(if (isArabic) "إلغاء" else "Cancel", color = MonoColors.TextSecondary)
+                }
+            }
+        }
+    }
+}
+
+private fun formatSpeed(bytesPerSec: Long): String {
+    val safe = bytesPerSec.coerceAtLeast(0L)
+    return when {
+        safe >= 1024L * 1024L -> String.format("%.1f MB/s", safe / (1024.0 * 1024.0))
+        safe >= 1024L -> String.format("%.0f KB/s", safe / 1024.0)
+        else -> "$safe B/s"
+    }
+}
+
+private fun formatSize(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe >= 1024L * 1024L * 1024L -> String.format("%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
+        safe >= 1024L * 1024L -> String.format("%.1f MB", safe / (1024.0 * 1024.0))
+        else -> String.format("%.0f KB", safe / 1024.0)
     }
 }
 

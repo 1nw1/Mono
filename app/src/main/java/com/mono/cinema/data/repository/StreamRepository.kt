@@ -64,7 +64,8 @@ class StreamRepository @Inject constructor(
         }
 
         val sorted = allStreams.sortedWith(
-            compareByDescending<StreamSource> { it.isPlayableDirect }
+            compareByDescending<StreamSource> { it.canPlayInternally }
+                .thenByDescending { it.isPlayableDirect }
                 .thenByDescending { StreamMetadataParser.qualityRank(it.quality) }
                 .thenByDescending { it.seeders ?: -1 }
         )
